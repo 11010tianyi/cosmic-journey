@@ -1221,6 +1221,8 @@ let earthFeatures = [];
 /** 贴图成功则优先用真实地表；失败时用 earthFeatures 多段椭圆回退 */
 let earthTextureImg = null;
 let cityLights = [];
+let cityBuildings = [];
+let asteroidBelt = [];
 let galaxyParticles = [];
 let frameCount2 = 0;
 let currentPhiloIndex = 0;
@@ -1266,6 +1268,13 @@ function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
 }
 
+function edgeFade(p, limit, edge) {
+    if (p <= 0 || p >= limit) return 0;
+    if (p < edge) return p / edge;
+    if (p > limit - edge) return (limit - p) / edge;
+    return 1;
+}
+
 function layoutIsCompact() {
     return window.matchMedia('(max-width: 900px), (max-height: 520px)').matches;
 }
@@ -1283,6 +1292,18 @@ function contentShiftY() {
     if (!layoutIsCompact()) return 0;
     if (window.innerHeight < 520) return -height * 0.05;
     return -height * 0.035;
+}
+
+// Radius, in screen pixels, that stays clear of the HUD, the science line, and the button dock.
+function stageSafeRadius() {
+    const compact = layoutIsCompact();
+    const short = window.innerHeight < 520;
+    const top = compact ? (short ? 96 : 156) : 176;
+    const bottomReserve = compact ? (short ? 104 : 188) : 198;
+    const cy = height / 2 + contentShiftY();
+    const up = cy - top;
+    const down = (height - bottomReserve) - cy;
+    return Math.max(64, Math.min(up, down, width * 0.36));
 }
 
 const SUPERSCRIPT_DIGITS = { '0':'⁰','1':'¹','2':'²','3':'³','4':'⁴','5':'⁵','6':'⁶','7':'⁷','8':'⁸','9':'⁹','-':'⁻' };
@@ -1306,14 +1327,16 @@ function placeScienceHint() {
     const now = performance.now();
     if (now - hintPlaceAt < 250) return;
     hintPlaceAt = now;
-    if (!layoutIsCompact() || window.innerHeight < 460) {
+    // Short landscape keeps the hint in the top-right corner from CSS.
+    if (layoutIsCompact() && window.innerHeight < 460) {
         hint.style.top = '';
         return;
     }
     const hud = document.querySelector('.scale-indicator');
     if (!hud) return;
     const bottom = hud.getBoundingClientRect().bottom;
-    hint.style.top = Math.round(bottom + 14) + 'px';
+    const stageTop = (hint.offsetParent || document.body).getBoundingClientRect().top;
+    hint.style.top = Math.round(bottom - stageTop + 12) + 'px';
 }
 
 function toast(message) {
@@ -1572,6 +1595,7 @@ function draw() {
     dt = clamp(dt, 0.001, 0.05);
 
     background(5, 5, 16);
+    imageMode(CORNER);
 
     if (openingCruise) {
         // Constant log speed, so the Milky Way is not a blur on the way to the city.
@@ -1604,7 +1628,9 @@ function draw() {
     let levelIndex = getCurrentLevelIndex();
 
     // Draw layers based on scale. Shift the art above the phone dock.
+    // The vignette stays in screen space — a translated image leaves a bright strip.
     drawDeepSpace();
+    push();
     const shift = contentShiftY();
     if (shift) translate(0, shift);
     drawNebulae(levelIndex);
@@ -1621,6 +1647,7 @@ function draw() {
 
     // Draw scale transition label in center
     drawScaleTransition(displayIndex);
+    pop();
 
     // Cinematic vignette above the scene (transparent at center, labels stay readable)
     if (vignetteSprite && backdropMode !== 2) image(vignetteSprite, 0, 0, width, height);
@@ -1739,9 +1766,13 @@ function drawStars(levelIndex) {
         let sx = cx + (s.x - cx) * 0.5 * f;
         let sy = cy + (s.y - cy) * 0.5 * f;
 
-        // Wrap around
+        // Tile the field, but fade at the edge so a star never pops to the opposite side.
         sx = ((sx % width) + width) % width;
         sy = ((sy % height) + height) % height;
+        const margin = Math.min(width, height) * 0.075;
+        const fade = edgeFade(sx, width, margin) * edgeFade(sy, height, margin);
+        if (fade < 0.04) continue;
+        alpha *= fade;
 
         let sz = s.size * (0.75 + 0.35 * f * depth);
 
@@ -1764,14 +1795,23 @@ function drawStars(levelIndex) {
             }
         }
 
+        // Diffraction spikes on the brightest stars — a cross, not a fog ball
+        if (!zoomingFast && s.size > 2.05 && s.brightness > 200 && levelIndex <= 4) {
+            stroke(s.color[0], s.color[1], s.color[2], alpha * 0.5);
+            strokeWeight(0.7);
+            const arm = sz * 3.4;
+            line(sx - arm, sy, sx + arm, sy);
+            line(sx, sy - arm * 0.72, sx, sy + arm * 0.72);
+        }
+
         noStroke();
         fill(s.color[0], s.color[1], s.color[2], alpha);
         ellipse(sx, sy, sz, sz);
 
         // Glow only for a few bright stars, and never while a fast zoom is in flight
         if (!zoomingFast && s.glow && s.size > 1.6 && levelIndex <= 5) {
-            fill(s.color[0], s.color[1], s.color[2], alpha * 0.1);
-            ellipse(sx, sy, sz * 4, sz * 4);
+            fill(s.color[0], s.color[1], s.color[2], alpha * 0.09);
+            ellipse(sx, sy, sz * 2.6, sz * 2.6);
         }
     }
 
@@ -1782,6 +1822,7 @@ function drawStars(levelIndex) {
 function drawMeteors(levelIndex) {
     if (levelIndex > 5) { meteors = []; return; }
     const now = performance.now();
+    if (nextMeteorMs === 0) nextMeteorMs = now + random(4500, 9000);
     if (now > nextMeteorMs && !zoomingFast) {
         nextMeteorMs = now + random(5000, 13000);
         meteors.push({
@@ -1838,6 +1879,7 @@ function makeNebulaSprite(cloud) {
     const S = 256;
     const gr = createGraphics(S, S);
     gr.pixelDensity(1);
+    gr.clear();
     const ctx = gr.drawingContext;
     const blob = (bx, by, br, col, a) => {
         const grad = ctx.createRadialGradient(bx, by, 0, bx, by, br);
@@ -1942,6 +1984,7 @@ function drawNebulae(levelIndex) {
 function makeRadialGlowSprite(r, g, b, size = 256) {
     const gr = createGraphics(size, size);
     gr.pixelDensity(1);
+    gr.clear();
     const ctx = gr.drawingContext;
     const grad = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
     grad.addColorStop(0, `rgba(${r},${g},${b},0.85)`);
@@ -1997,16 +2040,24 @@ function buildSpaceGradient() {
     try {
         const next = createGraphics(width, height);
         next.pixelDensity(1);
-        next.clear();
-        next.noStroke();
-        const maxR = Math.max(width, height);
-        const step = Math.max(18, maxR / (COARSE_POINTER ? 18 : 26));
-        for (let r = maxR; r > 0; r -= step) {
-            const t = r / maxR;
-            const shade = 6 + (1 - t) * 14;
-            next.fill(shade * 0.7, shade * 0.85, shade + 8, 16);
-            next.ellipse(width / 2, height / 2, r, r);
-        }
+        const ctx = next.drawingContext;
+        const rad = Math.hypot(width, height) * 0.78;
+        const grad = ctx.createRadialGradient(width * 0.5, height * 0.46, rad * 0.05, width * 0.5, height * 0.52, rad);
+        grad.addColorStop(0, '#1a2148');
+        grad.addColorStop(0.42, '#0c1028');
+        grad.addColorStop(1, '#050510');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
+        ctx.save();
+        ctx.translate(width * 0.5, height * 0.5);
+        ctx.rotate(-0.22);
+        const band = ctx.createLinearGradient(0, -height * 0.14, 0, height * 0.14);
+        band.addColorStop(0, 'rgba(170, 186, 220, 0)');
+        band.addColorStop(0.5, 'rgba(186, 198, 230, 0.055)');
+        band.addColorStop(1, 'rgba(170, 186, 220, 0)');
+        ctx.fillStyle = band;
+        ctx.fillRect(-width, -height * 0.14, width * 2, height * 0.28);
+        ctx.restore();
         spaceGradient = next;
     } catch (e) {
         spaceGradient = null;
@@ -2048,7 +2099,7 @@ function drawDeepSpace() {
             }
         }
         noStroke();
-        fill(c[0], c[1], c[2], 40);
+        fill(c[0], c[1], c[2], 16);
         rect(0, 0, width, height);
     }
 
@@ -2124,6 +2175,11 @@ function drawGalaxy(levelIndex) {
     // Soft galactic glow behind the particles (pre-rendered sprite)
     drawGlow(glowSprites.warm, 0, 0, galaxyRadius * 2.7, 0.42 * alpha, 0.55);
 
+    // Stellar bar: warm light under the arms, before the star particles
+    noStroke();
+    fill(255, 198, 140, 34 * alpha);
+    ellipse(0, 0, galaxyRadius * 0.62, galaxyRadius * 0.13);
+
     noStroke();
     for (let i = 0; i < galaxyParticles.length; i += stride) {
         let p = galaxyParticles[i];
@@ -2140,12 +2196,18 @@ function drawGalaxy(levelIndex) {
         ellipse(sx, sy, p.size, p.size);
     }
 
-    // Galaxy core glow
-    let coreStep = (COARSE_POINTER || zoomingFast) ? 10 : 4;
-    for (let r = 70; r > 0; r -= coreStep) {
-        fill(255, 240, 200, map(r, 0, 70, 35, 0) * alpha);
-        ellipse(0, 0, r, r * 0.55);
-    }
+    // Galaxy core glow — one soft disc, not stacked bands
+    fill(255, 236, 196, 28 * alpha);
+    ellipse(0, 0, 54, 30);
+    fill(255, 248, 230, 50 * alpha);
+    ellipse(0, 0, 16, 10);
+
+    // Dust lane over the disc. Dark, thin, and broken so the arms still read.
+    fill(5, 4, 12, 52 * alpha);
+    ellipse(0, 0, galaxyRadius * 1.85, galaxyRadius * 0.065);
+    fill(16, 9, 14, 48 * alpha);
+    ellipse(galaxyRadius * 0.22, galaxyRadius * 0.012, galaxyRadius * 0.55, galaxyRadius * 0.055);
+    ellipse(-galaxyRadius * 0.34, -galaxyRadius * 0.01, galaxyRadius * 0.42, galaxyRadius * 0.045);
 
     // Sun position marker (in Orion Arm) — follows the differential rotation at its radius
     let sunAngle = 0.8 + rotation * (1.35 - 0.55 * 0.85);
@@ -2184,6 +2246,15 @@ function generateSolarSystem() {
         { name: "天王星", dist: 340, size: 10, color: [150, 210, 230], glow: null },
         { name: "海王星", dist: 380, size: 10, color: [60, 100, 220], glow: null },
     ];
+    asteroidBelt = [];
+    const beltCount = COARSE_POINTER ? 42 : 78;
+    for (let i = 0; i < beltCount; i++) {
+        asteroidBelt.push({
+            ang: Math.random() * Math.PI * 2,
+            dist: 188 + Math.random() * 28,
+            size: 0.6 + Math.random() * 1.3
+        });
+    }
 }
 
 function drawSolarSystemView(levelIndex) {
@@ -2201,14 +2272,21 @@ function drawSolarSystemView(levelIndex) {
     alpha = constrain(alpha, 0, 1);
 
     push();
-    translate(width / 2, height / 2);
-    const s = viewScale();
-    scale(s);
-    const label = function (px) { textSize(px / s); };
+    const compact = layoutIsCompact();
+    const short = window.innerHeight < 520;
+    const top = compact ? (short ? 96 : 156) : 176;
+    const bottom = height - (compact ? (short ? 104 : 188) : 198);
+    const shift = contentShiftY();
+    translate(width / 2, (top + bottom) / 2 - shift);
+    const safeR = Math.max(64, Math.min((bottom - top) / 2 - 6, width * 0.36));
+    const fit = safeR / 410;
+    scale(fit);
+    const label = function (px) { textSize(px / fit); };
+    const orbitWeight = 1.05 / fit;
 
     if (levelIndex === 4 || levelIndex === 5) {
         stroke(165, 205, 255, 26 * alpha);
-        strokeWeight(0.5);
+        strokeWeight(orbitWeight);
         noFill();
         for (let body of solarSystemBodies) {
             if (body.dist > 0) {
@@ -2219,28 +2297,66 @@ function drawSolarSystemView(levelIndex) {
 
         drawGlow(glowSprites.sun, 0, 0, 210, 0.75 * alpha);
 
+        if (!zoomingFast || !COARSE_POINTER) {
+            noStroke();
+            fill(168, 156, 136, 150 * alpha);
+            for (let rock of asteroidBelt) {
+                const ang = rock.ang + frameCount2 * 0.0016;
+                ellipse(Math.cos(ang) * rock.dist, Math.sin(ang) * rock.dist, rock.size, rock.size);
+            }
+        }
+
         for (let i = 0; i < solarSystemBodies.length; i++) {
             let body = solarSystemBodies[i];
             let angle = frameCount2 * 0.002 * (1 / (i + 1)) + i * 0.7;
             let px = cos(angle) * body.dist;
             let py = sin(angle) * body.dist;
 
+            if (body.ring) {
+                push();
+                translate(px, py);
+                rotate(-0.55);
+                noFill();
+                stroke(196, 176, 140, 70 * alpha);
+                strokeWeight(4.2);
+                ellipse(0, 0, body.size * 2.4, body.size * 0.62);
+                stroke(236, 220, 186, 160 * alpha);
+                strokeWeight(1.3);
+                ellipse(0, 0, body.size * 2.05, body.size * 0.5);
+                stroke(80, 62, 48, 90 * alpha);
+                strokeWeight(2);
+                ellipse(0, 0, body.size * 1.52, body.size * 0.34);
+                pop();
+            }
+
             fill(body.color[0], body.color[1], body.color[2], 255 * alpha);
             noStroke();
             ellipse(px, py, body.size, body.size);
+
+            if (body.dist > 0) {
+                fill(5, 8, 22, 82 * alpha);
+                ellipse(px + body.size * 0.22, py + body.size * 0.15, body.size * 0.76, body.size * 0.76);
+            } else {
+                fill(255, 250, 232, 235 * alpha);
+                ellipse(0, 0, body.size * 0.4, body.size * 0.4);
+                if (!zoomingFast) {
+                    push();
+                    rotate(frameCount2 * 0.0035);
+                    stroke(255, 214, 140, 46 * alpha);
+                    strokeWeight(1 / fit);
+                    for (let k = 0; k < 8; k++) {
+                        const a = k * Math.PI / 4;
+                        line(Math.cos(a) * 20, Math.sin(a) * 20, Math.cos(a) * 36, Math.sin(a) * 36);
+                    }
+                    pop();
+                }
+            }
 
             if (body.glow && body.dist > 0) {
                 drawGlow(glowSprites.blue, px, py, body.size * 7.5, 0.5 * alpha);
             }
 
-            if (body.ring) {
-                noFill();
-                stroke(220, 200, 150, 150 * alpha);
-                strokeWeight(2);
-                ellipse(px, py, body.size * 2.2, body.size * 0.6);
-            }
-
-            if (body.dist > 0 && (s > 0.82 || body.name === '地球' || body.name === '木星' || body.name === '土星' || body.name === '火星')) {
+            if (body.dist > 0 && (fit > 0.4 || body.name === '地球' || body.name === '木星' || body.name === '土星' || body.name === '火星')) {
                 fill(255, 255, 255, 180 * alpha);
                 noStroke();
                 textAlign(CENTER);
@@ -2253,7 +2369,7 @@ function drawSolarSystemView(levelIndex) {
         let earthBody = solarSystemBodies[3];
         let orbitSize = earthBody.dist * 2;
         stroke(165, 205, 255, 34 * alpha);
-        strokeWeight(0.6);
+        strokeWeight(orbitWeight);
         noFill();
         ellipse(0, 0, orbitSize, orbitSize);
 
@@ -2261,6 +2377,8 @@ function drawSolarSystemView(levelIndex) {
         fill(255, 200, 50, 255 * alpha);
         noStroke();
         ellipse(0, 0, 26, 26);
+        fill(255, 250, 230, 220 * alpha);
+        ellipse(0, 0, 10, 10);
 
         let ang = frameCount2 * 0.003 + 1.1;
         let ex = cos(ang) * earthBody.dist;
@@ -2268,6 +2386,8 @@ function drawSolarSystemView(levelIndex) {
         drawGlow(glowSprites.blue, ex, ey, earthBody.size * 7.5, 0.5 * alpha);
         fill(earthBody.color[0], earthBody.color[1], earthBody.color[2], 255 * alpha);
         ellipse(ex, ey, earthBody.size, earthBody.size);
+        fill(5, 8, 22, 80 * alpha);
+        ellipse(ex + 2.2, ey + 1.6, 6, 6);
 
         fill(255, 255, 255, 200 * alpha);
         textAlign(CENTER);
@@ -2285,7 +2405,7 @@ function drawSolarSystemView(levelIndex) {
 
         noFill();
         stroke(255, 255, 255, 35 * alpha);
-        strokeWeight(0.55);
+        strokeWeight(orbitWeight);
         ellipse(0, 0, moonDist * 2, moonDist * 2 * 0.9);
 
         drawGlow(glowSprites.blue, 0, 0, 76, 0.5 * alpha);
@@ -2293,12 +2413,18 @@ function drawSolarSystemView(levelIndex) {
         fill(50, 130, 230, 255 * alpha);
         noStroke();
         ellipse(0, 0, 22, 22);
+        fill(5, 8, 22, 70 * alpha);
+        ellipse(4, 3, 14, 14);
 
         fill(210, 210, 220, 255 * alpha);
         ellipse(mx, my, 9, 9);
+        fill(40, 42, 58, 80 * alpha);
+        ellipse(mx + 2, my + 1.4, 6, 6);
 
         fill(255, 200, 50, 210 * alpha);
         ellipse(108, 18, 20, 20);
+        fill(255, 248, 220, 180 * alpha);
+        ellipse(108, 18, 8, 8);
 
         fill(255, 255, 255, 195 * alpha);
         textAlign(CENTER);
@@ -2378,10 +2504,11 @@ function generateEarthFeatures() {
 
 function drawEarthTextureDisk(earthR, alpha, rotation) {
     if (!earthTextureImg || earthTextureImg.width <= 0) return false;
-    let tw = earthTextureImg.width;
+    let dispW = earthTextureImg.width;
     let th = earthTextureImg.height;
-    let dispW = earthR * 2.38;
-    let dispH = dispW * (th / tw);
+    let tw = dispW;
+    let dispH = earthR * 2.12;
+    dispW = dispH * (tw / th);
     let du = rotation % 1;
     if (du < 0) du += 1;
     let ox = -dispW * 0.5 - du * dispW;
@@ -2447,28 +2574,24 @@ function drawEarthView(levelIndex) {
     push();
     translate(width / 2, height / 2);
 
-    let earthR = min(width, height) * 0.35;
+    let earthR = Math.min(Math.min(width, height) * 0.35, stageSafeRadius() * 0.9);
 
     // Atmospheric halo behind the sphere (pre-rendered sprite; the ocean disc covers its center)
-    drawGlow(glowSprites.blue, 0, 0, earthR * 3.1, 0.5 * alpha);
+    drawGlow(glowSprites.blue, 0, 0, earthR * 3.1, 0.55 * alpha);
 
-    // Earth sphere
     // Ocean
     noStroke();
-    for (let r = earthR; r > earthR - 5; r -= 1) {
-        fill(30, 80, 180, map(r, earthR - 5, earthR, 0, 200) * alpha);
-        ellipse(0, 0, r * 2, r * 2);
-    }
+    fill(20, 58, 148, 235 * alpha);
+    ellipse(0, 0, earthR * 2 - 8, earthR * 2 - 8);
 
-    // Ocean fill
-    fill(25, 70, 160, 230 * alpha);
-    ellipse(0, 0, earthR * 2 - 10, earthR * 2 - 10);
-
-    // Atmosphere glow
-    for (let r = earthR + 30; r > earthR; r -= (COARSE_POINTER ? 6 : 3)) {
-        fill(100, 180, 255, map(r, earthR, earthR + 30, 15, 0) * alpha);
-        ellipse(0, 0, r * 2, r * 2);
-    }
+    // Limb: two strokes, not a stack of translucent discs
+    noFill();
+    stroke(150, 206, 255, 55 * alpha);
+    strokeWeight(7);
+    ellipse(0, 0, earthR * 2 + 6, earthR * 2 + 6);
+    stroke(214, 236, 255, 110 * alpha);
+    strokeWeight(1.6);
+    ellipse(0, 0, earthR * 2 - 2, earthR * 2 - 2);
 
     // 大陆：优先 NASA/three.js 示例贴图（等距圆柱投影 + 圆形裁剪滚动）；失败则用多段椭圆回退
     let rotation = frameCount2 * 0.0003;
@@ -2497,17 +2620,23 @@ function drawEarthView(levelIndex) {
     strokeWeight(2.5);
     ellipse(0, 0, earthR * 2 - 6, earthR * 2 - 6);
 
-    // Cloud layer
-    for (let i = 0; i < 8; i++) {
-        let cloudAngle = rotation * 2 + i * 0.8;
-        let cloudR = earthR * (0.3 + i * 0.08);
-        let cx = cos(cloudAngle) * cloudR;
-        let cy = sin(cloudAngle) * cloudR * 0.5;
+    if (!usedTex) {
+        push();
+        drawingContext.save();
+        drawingContext.beginPath();
+        drawingContext.arc(0, 0, earthR - 7, 0, Math.PI * 2);
+        drawingContext.clip();
         noStroke();
-        fill(255, 255, 255, 10 * alpha);
-        ellipse(cx, cy, (40 + i * 10) * 1.45, (15 + i * 3) * 1.5);
-        fill(255, 255, 255, 26 * alpha);
-        ellipse(cx, cy, 40 + i * 10, 15 + i * 3);
+        fill(255, 255, 255, 22 * alpha);
+        ellipse(-earthR * 0.32, -earthR * 0.24, earthR * 0.16, earthR * 0.06);
+        for (let i = 0; i < 5; i++) {
+            let cloudAngle = rotation * 1.6 + i * 1.1;
+            let cloudR = earthR * (0.2 + (i % 3) * 0.16);
+            fill(255, 255, 255, 16 * alpha);
+            ellipse(cos(cloudAngle) * cloudR, sin(cloudAngle) * cloudR * 0.4, 36 + i * 6, 12);
+        }
+        drawingContext.restore();
+        pop();
     }
 
     // "You are here" marker for Asia
@@ -2544,18 +2673,59 @@ function generateCityLights() {
     cityLights = [];
     const count = RENDER.cityLights;
     for (let i = 0; i < count; i++) {
+        const ang = random(TWO_PI);
+        const rad = random(40, 340);
         cityLights.push({
-            x: random(-300, 300),
-            y: random(-200, 200),
-            size: random(1, 4),
+            x: Math.cos(ang) * rad * random(0.55, 1.15),
+            y: Math.sin(ang) * rad * 0.62,
+            size: random(0.8, 2.6),
             color: random([
-                [255, 200, 100],
-                [255, 150, 50],
-                [200, 220, 255],
-                [255, 100, 100],
-                [100, 255, 200]
+                [255, 196, 120],
+                [255, 150, 70],
+                [186, 206, 255],
+                [255, 120, 110],
+                [120, 230, 190]
             ]),
-            flicker: random(0.02, 0.08)
+            phase: random(TWO_PI)
+        });
+    }
+
+    cityBuildings = [];
+    const specs = [
+        [-156, -86, 32, 74],
+        [-116, -108, 24, 118],
+        [-84, -72, 30, 62],
+        [-46, -98, 22, 100],
+        [46, -80, 34, 76],
+        [88, -112, 22, 124],
+        [118, -70, 30, 64],
+        [154, -92, 20, 84],
+        [-148, 24, 38, 54],
+        [-100, 18, 26, 78],
+        [-64, 32, 34, 48],
+        [36, 16, 24, 90],
+        [70, 28, 36, 58],
+        [114, 14, 22, 72]
+    ];
+    for (let spec of specs) {
+        const windows = [];
+        for (let wy = 7; wy < spec[3] - 6; wy += 11) {
+            for (let wx = 5; wx < spec[2] - 4; wx += 8) {
+                windows.push({
+                    ox: wx,
+                    oy: wy,
+                    lit: Math.random() > 0.42,
+                    phase: Math.random() * TWO_PI
+                });
+            }
+        }
+        cityBuildings.push({
+            x: spec[0],
+            y: spec[1],
+            w: spec[2],
+            h: spec[3],
+            windows: windows,
+            antenna: Math.random() < 0.4
         });
     }
 }
@@ -2568,84 +2738,96 @@ function drawCityView(levelIndex) {
 
     push();
     translate(width / 2, height / 2);
-    const s = viewScale();
-    scale(s);
+    const safe = stageSafeRadius();
+    const fit = Math.min(viewScale(), safe / 300);
+    scale(fit);
 
-    // City grid
-    stroke(60, 80, 100, 30 * alpha);
-    strokeWeight(0.5);
-    for (let x = -400; x <= 400; x += 30) {
-        line(x, -300, x, 300);
-    }
-    for (let y = -300; y <= 300; y += 30) {
-        line(-400, y, 400, y);
-    }
+    // Night ground
+    noStroke();
+    fill(7, 10, 24, 210 * alpha);
+    ellipse(0, 18, 760, 460);
+    fill(12, 28, 26, 90 * alpha);
+    ellipse(-210, -6, 150, 96);
+    ellipse(196, 86, 120, 70);
 
-    // Warm ambient glow pooled over the city
-    drawGlow(glowSprites.warm, 0, 20, 780, 0.15 * alpha);
+    // River
+    noFill();
+    stroke(18, 42, 72, 150 * alpha);
+    strokeWeight(16);
+    bezier(-280, 150, -80, 40, 70, 130, 260, 36);
+    stroke(150, 198, 220, 50 * alpha);
+    strokeWeight(1.4);
+    bezier(-280, 146, -80, 36, 70, 126, 260, 32);
 
-    // City lights
+    // Street hierarchy: alleys, then the two arterials
+    stroke(46, 58, 78, 50 * alpha);
+    strokeWeight(1);
+    for (let x = -240; x <= 240; x += 48) line(x, -210, x, 210);
+    for (let y = -180; y <= 200; y += 44) line(-280, y, 280, y);
+    stroke(72, 78, 96, 90 * alpha);
+    strokeWeight(7);
+    line(-320, 6, 320, 6);
+    line(8, -230, 8, 230);
+    const dash = (frameCount2 * 0.35) % 18;
+    stroke(255, 196, 110, 70 * alpha);
+    strokeWeight(1.2);
+    for (let x = -300 + dash; x < 300; x += 18) line(x, 6, x + 7, 6);
+
+    drawGlow(glowSprites.warm, 0, 24, 720, 0.16 * alpha);
+
     noStroke();
     for (let l of cityLights) {
-        let flicker = sin(frameCount2 * l.flicker) * 0.3 + 0.7;
-        fill(l.color[0], l.color[1], l.color[2], 200 * alpha * flicker);
+        const flicker = 0.75 + Math.sin(frameCount2 * 0.02 + l.phase) * 0.25;
+        fill(l.color[0], l.color[1], l.color[2], 170 * alpha * flicker);
         ellipse(l.x, l.y, l.size, l.size);
-
-        if (!zoomingFast && !COARSE_POINTER) {
-            fill(l.color[0], l.color[1], l.color[2], 20 * alpha * flicker);
-            ellipse(l.x, l.y, l.size * 4, l.size * 4);
-        }
     }
 
-    // Roads
-    stroke(80, 80, 100, 60 * alpha);
-    strokeWeight(3);
-    line(-400, 0, 400, 0);
-    line(0, -300, 0, 300);
+    const lamps = [[-180, 6], [-60, 6], [70, 6], [190, 6], [8, -120], [8, 130]];
+    for (let lamp of lamps) {
+        fill(255, 214, 150, 220 * alpha);
+        ellipse(lamp[0], lamp[1], 3.2, 3.2);
+        if (!zoomingFast) drawGlow(glowSprites.warm, lamp[0], lamp[1], 28, 0.28 * alpha);
+    }
 
-    // Buildings (simple rectangles)
-    noStroke();
-    let buildings = [
-        { x: -80, y: -40, w: 30, h: 80 },
-        { x: -30, y: -60, w: 25, h: 100 },
-        { x: 20, y: -30, w: 35, h: 70 },
-        { x: 70, y: -50, w: 20, h: 90 },
-        { x: -60, y: 30, w: 40, h: 50 },
-        { x: 40, y: 40, w: 30, h: 60 },
-    ];
-
-    for (let b of buildings) {
-        fill(30, 40, 60, 150 * alpha);
+    for (let b of cityBuildings) {
+        fill(0, 0, 0, 40 * alpha);
+        ellipse(b.x + b.w * 0.5, b.y + b.h + 4, b.w * 0.9, 8);
+        fill(22, 30, 52, 210 * alpha);
         rect(b.x, b.y, b.w, b.h, 2);
-
-        // Windows
-        for (let wy = b.y + 5; wy < b.y + b.h - 5; wy += 10) {
-            for (let wx = b.x + 4; wx < b.x + b.w - 4; wx += 8) {
-                let on = noise(wx * 0.1, wy * 0.1, frameCount2 * 0.01) > 0.4;
-                if (on) {
-                    fill(255, 220, 100, 180 * alpha);
-                    rect(wx, wy, 4, 5);
-                }
-            }
+        fill(36, 48, 74, 180 * alpha);
+        rect(b.x, b.y, b.w, 4);
+        if (b.antenna) {
+            stroke(150, 170, 190, 120 * alpha);
+            strokeWeight(1);
+            line(b.x + b.w * 0.5, b.y, b.x + b.w * 0.5, b.y - 10);
+            noStroke();
+            fill(255, 80, 80, 180 * alpha);
+            ellipse(b.x + b.w * 0.5, b.y - 11, 2.4, 2.4);
+        }
+        for (let w of b.windows) {
+            const breathe = Math.sin(frameCount2 * 0.012 + w.phase);
+            if (!w.lit || breathe < -0.55) continue;
+            fill(255, 214, 130, 200 * alpha);
+            rect(b.x + w.ox, b.y + w.oy, 3.5, 4.5, 0.5);
         }
     }
 
-    const cap = -Math.min(height * 0.3, 250) / s;
-    fill(255, 255, 255, 235 * alpha);
+    const cap = 210;
+    fill(255, 255, 255, 230 * alpha);
     textAlign(CENTER);
     textFont('Noto Sans SC');
-    textSize(17 / s);
-    text(viewerCityLabel || '…', 0, cap);
-    textSize(12 / s);
+    textSize(15 / fit);
+    text(viewerCityLabel || '城市尺度', 0, cap);
+    textSize(11 / fit);
     textFont('Orbitron');
     fill(0, 229, 255, 210 * alpha);
     if (viewerGeoStatus === 'naming' || viewerGeoStatus === 'ready') {
-        text(formatLatLon(viewerLat, viewerLon), 0, cap + 26 / s);
+        text(formatLatLon(viewerLat, viewerLon), 0, cap + 22 / fit);
     }
     textFont('Noto Sans SC');
-    textSize(11 / s);
+    textSize(11 / fit);
     fill(200, 205, 230, 170 * alpha);
-    const warmY = cap + 48 / s;
+    const warmY = cap + (viewerGeoStatus === 'naming' || viewerGeoStatus === 'ready' ? 42 : 22) / fit;
     if (viewerGeoStatus === 'ready' && viewerWarmLine) {
         text(viewerWarmLine, 0, warmY);
     } else if (viewerWarmLine) {
@@ -2669,23 +2851,34 @@ function drawYouMarker(levelIndex) {
     push();
     translate(width / 2, height / 2);
 
-    // Pulsing rings
-    let pulse = sin(frameCount2 * 0.03) * 0.3 + 0.7;
-    drawGlow(glowSprites.cyan, 0, 0, 140, 0.32 * alpha * pulse);
-    noFill();
-    for (let i = 0; i < 3; i++) {
-        let ringSize = 30 + i * 25 + sin(frameCount2 * 0.02 + i) * 10;
-        stroke(0, 229, 255, (80 - i * 25) * alpha * pulse);
-        strokeWeight(2);
-        ellipse(0, 0, ringSize, ringSize);
-    }
-
-    // Center dot
+    const groundW = Math.min(width, height) * 0.34;
     noStroke();
+    fill(8, 12, 28, 150 * alpha);
+    ellipse(0, 20, groundW, groundW * 0.16);
+    noFill();
+    stroke(0, 229, 255, 46 * alpha);
+    strokeWeight(1);
+    ellipse(0, 20, groundW, groundW * 0.16);
+
+    // A single ring travels outward from the figure.
+    let pulse = sin(frameCount2 * 0.03) * 0.25 + 0.75;
+    drawGlow(glowSprites.cyan, 0, 4, 120, 0.28 * alpha * pulse);
+    const u = (frameCount2 % 110) / 110;
+    noFill();
+    stroke(0, 229, 255, (1 - u) * 120 * alpha);
+    strokeWeight(1.4);
+    ellipse(0, 4, 18 + u * 86, 18 + u * 86);
+
+    stroke(232, 246, 255, 235 * alpha);
+    strokeWeight(1.7);
+    line(0, 15, 0, 1);
+    line(-7, 10, -1, 6);
+    line(7, 10, 1, 6);
+    noStroke();
+    fill(232, 246, 255, 240 * alpha);
+    ellipse(0, -4, 7, 7);
     fill(0, 229, 255, 255 * alpha);
-    ellipse(0, 0, 10, 10);
-    fill(0, 229, 255, 50 * alpha);
-    ellipse(0, 0, 30, 30);
+    ellipse(0, 15, 5, 3.2);
 
     // Text
     fill(0, 229, 255, 255 * alpha);
